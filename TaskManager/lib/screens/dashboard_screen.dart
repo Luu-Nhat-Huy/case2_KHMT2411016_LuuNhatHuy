@@ -1,4 +1,4 @@
-
+import 'notification_screen.dart';
 import 'package:flutter/material.dart';
 
 import '../models/task_model.dart';
@@ -22,6 +22,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
   List<TaskModel> tasks = [];
 
   bool loading = true;
+  int unreadNotificationCount = 0;
 
   String view = 'all';
   String statusFilter = 'all';
@@ -39,12 +40,31 @@ class _DashboardScreenState extends State<DashboardScreen> {
     super.initState();
     _loadUser();
     _load();
+    _loadUnreadNotifications();
   }
 
   @override
   void dispose() {
     searchController.dispose();
     super.dispose();
+  }
+
+  // =====================================================
+  // TẢI SỐ LƯỢNG THÔNG BÁO CHƯA ĐỌC
+  // =====================================================
+
+  Future<void> _loadUnreadNotifications() async {
+    try {
+      final count = await ApiService.getUnreadNotificationCount();
+
+      if (!mounted) return;
+
+      setState(() {
+        unreadNotificationCount = count;
+      });
+    } catch (e) {
+      debugPrint('Lỗi tải số thông báo: $e');
+    }
   }
 
   // =====================================================
@@ -354,6 +374,52 @@ class _DashboardScreenState extends State<DashboardScreen> {
           style: TextStyle(fontWeight: FontWeight.w800),
         ),
         actions: [
+          IconButton(
+            tooltip: 'Thông báo',
+            onPressed: () async {
+              await Navigator.push(
+                context,
+                MaterialPageRoute(
+                  builder: (_) => const NotificationScreen(),
+                ),
+              );
+
+              _loadUnreadNotifications();
+            },
+            icon: Stack(
+              clipBehavior: Clip.none,
+              children: [
+                const Icon(Icons.notifications_outlined, size: 27),
+                if (unreadNotificationCount > 0)
+                  Positioned(
+                    right: -5,
+                    top: -5,
+                    child: Container(
+                      padding: const EdgeInsets.all(4),
+                      constraints: const BoxConstraints(
+                        minWidth: 17,
+                        minHeight: 17,
+                      ),
+                      decoration: const BoxDecoration(
+                        color: Colors.red,
+                        shape: BoxShape.circle,
+                      ),
+                      child: Text(
+                        unreadNotificationCount > 99
+                            ? '99+'
+                            : '$unreadNotificationCount',
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 9,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
           IconButton(
             tooltip: 'Hồ sơ cá nhân',
             onPressed: () async {

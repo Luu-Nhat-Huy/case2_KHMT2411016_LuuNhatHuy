@@ -3,6 +3,7 @@ const cors = require("cors");
 
 const authRoutes = require("./routes/authRoutes");
 const taskRoutes = require("./routes/taskRoutes");
+const notificationRoutes = require("./routes/notificationRoutes");
 
 const app = express();
 
@@ -23,6 +24,9 @@ app.use("/api/auth", authRoutes);
 
 // API quan ly cong viec
 app.use("/api/tasks", taskRoutes);
+
+// API quan ly thong bao
+app.use("/api/notifications", notificationRoutes);
 
 // Xu ly API khong ton tai
 app.use((req, res) => {

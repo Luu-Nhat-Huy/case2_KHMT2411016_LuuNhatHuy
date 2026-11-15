@@ -1,6 +1,8 @@
 const mongoose = require("mongoose");
 const Task = require("../models/task");
 const User = require("../models/user");
+const { sendEmail } = require("../services/emailService");
+const { createNotification } = require("../services/notificationService");
 
 // =====================================================
 // HÀM HỖ TRỢ
@@ -164,6 +166,72 @@ function getAssignedIds(task) {
   }
 
   return [...new Set(ids)];
+}
+
+// Lấy danh sách ID người được chia sẻ công việc
+function getSharedIds(task) {
+  return [...new Set((task.sharedWith || []).map((item) => getUserId(item.user)).filter(Boolean))];
+}
+
+// Tạo thông báo trong ứng dụng và gửi email cho từng người nhận.
+// Lỗi gửi thông báo/email không làm thất bại thao tác công việc đã lưu.
+async function notifyTaskUsers({
+  userIds = [],
+  actorId,
+  task,
+  type,
+  title,
+  message,
+  emailSubject,
+}) {
+  try {
+    const actor = actorId ? actorId.toString() : null;
+    const recipients = [...new Set(userIds.map((id) => getUserId(id)).filter(Boolean))]
+      .filter((id) => id !== actor);
+
+    if (!recipients.length) return;
+
+    const users = await User.find({ _id: { $in: recipients } }).select("_id fullName email");
+
+    await Promise.all(users.map(async (user) => {
+      const recipientId = user._id.toString();
+
+      try {
+        await createNotification({
+          recipient: user._id,
+          sender: actorId || null,
+          task: task?._id || task || null,
+          type: type || "other",
+          title,
+          message,
+        });
+      } catch (notificationError) {
+        console.error(`Khong tao duoc thong bao cho ${recipientId}:`, notificationError.message);
+      }
+
+      if (user.email) {
+        const safeName = String(user.fullName || "ban").replace(/[&<>\"']/g, (char) => ({
+          "&": "&amp;", "<": "&lt;", ">": "&gt;", '\"': "&quot;", "'": "&#39;",
+        }[char]));
+        const safeMessage = String(message || "").replace(/[&<>\"']/g, (char) => ({
+          "&": "&amp;", "<": "&lt;", ">": "&gt;", '\"': "&quot;", "'": "&#39;",
+        }[char]));
+        const safeTitle = String(task?.title || "Task Manager").replace(/[&<>\"']/g, (char) => ({
+          "&": "&amp;", "<": "&lt;", ">": "&gt;", '\"': "&quot;", "'": "&#39;",
+        }[char]));
+
+        await sendEmail({
+          to: user.email,
+          subject: emailSubject || "Task Manager - Thong bao moi",
+          type: type || "other",
+          task: task?._id || task || null,
+          html: `<div style="font-family:Arial,sans-serif;line-height:1.6"><h2>Task Manager</h2><p>Xin chao ${safeName},</p><p>${safeMessage}</p><p><strong>Cong viec:</strong> ${safeTitle}</p><p>Hay mo ung dung Task Manager de xem chi tiet.</p></div>`,
+        });
+      }
+    }));
+  } catch (error) {
+    console.error("Loi xu ly thong bao cong viec:", error.message);
+  }
 }
 
 // Kiểm tra người dùng có phải Editor được chia sẻ không
@@ -359,6 +427,26 @@ exports.createTask = async (req, res) => {
     });
 
     const result = await populateTask(Task.findById(task._id));
+
+    await notifyTaskUsers({
+      userIds: uniqueAssignedIds,
+      actorId: userId,
+      task,
+      type: "task_assigned",
+      title: "Ban duoc giao cong viec moi",
+      message: `Ban vua duoc giao cong viec: ${task.title}`,
+      emailSubject: `Task Manager - Ban duoc giao: ${task.title}`,
+    });
+
+    await notifyTaskUsers({
+      userIds: sharedIds,
+      actorId: userId,
+      task,
+      type: "task_shared",
+      title: "Co nguoi chia se cong viec voi ban",
+      message: `Ban vua duoc chia se cong viec: ${task.title}`,
+      emailSubject: `Task Manager - Cong viec duoc chia se: ${task.title}`,
+    });
 
     return res.status(201).json({
       message: "Tao cong viec thanh cong.",
@@ -743,6 +831,15 @@ exports.updateTask = async (req, res) => {
       });
     }
 
+    const previousStatus = task.status;
+    const previousTitle = task.title;
+    const previousDescription = task.description;
+    const previousPriority = task.priority;
+    const previousStartDate = task.startDate ? new Date(task.startDate).getTime() : null;
+    const previousDueDate = task.dueDate ? new Date(task.dueDate).getTime() : null;
+    const previousAssignedIds = getAssignedIds(task);
+    const previousSharedIds = getSharedIds(task);
+
     const currentUserId = userId.toString();
     const ownerId = getUserId(task.createdBy);
 
@@ -991,6 +1088,66 @@ exports.updateTask = async (req, res) => {
 
     await task.save();
 
+    const currentAssignedIds = getAssignedIds(task);
+    const currentSharedIds = getSharedIds(task);
+    const newlyAssignedIds = currentAssignedIds.filter((id) => !previousAssignedIds.includes(id));
+    const newlySharedIds = currentSharedIds.filter((id) => !previousSharedIds.includes(id));
+
+    await notifyTaskUsers({
+      userIds: newlyAssignedIds,
+      actorId: userId,
+      task,
+      type: "task_assigned",
+      title: "Ban duoc giao cong viec moi",
+      message: `Ban vua duoc giao cong viec: ${task.title}`,
+      emailSubject: `Task Manager - Ban duoc giao: ${task.title}`,
+    });
+
+    await notifyTaskUsers({
+      userIds: newlySharedIds,
+      actorId: userId,
+      task,
+      type: "task_shared",
+      title: "Co nguoi chia se cong viec voi ban",
+      message: `Ban vua duoc chia se cong viec: ${task.title}`,
+      emailSubject: `Task Manager - Cong viec duoc chia se: ${task.title}`,
+    });
+
+    const importantInfoChanged =
+      previousTitle !== task.title ||
+      previousDescription !== task.description ||
+      previousPriority !== task.priority ||
+      previousStartDate !== (task.startDate ? new Date(task.startDate).getTime() : null) ||
+      previousDueDate !== (task.dueDate ? new Date(task.dueDate).getTime() : null);
+
+    const relatedUserIds = [
+      ...currentAssignedIds,
+      ...currentSharedIds,
+      getUserId(task.createdBy),
+    ];
+
+    if (previousStatus !== "completed" && task.status === "completed") {
+      await notifyTaskUsers({
+        userIds: relatedUserIds,
+        actorId: userId,
+        task,
+        type: "task_completed",
+        title: "Cong viec da hoan thanh",
+        message: `Cong viec "${task.title}" da duoc danh dau hoan thanh.`,
+        emailSubject: `Task Manager - Hoan thanh: ${task.title}`,
+      });
+    } else if (importantInfoChanged) {
+      await notifyTaskUsers({
+        userIds: relatedUserIds,
+        actorId: userId,
+        task,
+        type: "task_updated",
+        title: "Cong viec vua duoc cap nhat",
+        message: `Thong tin cong viec "${task.title}" vua duoc cap nhat.`,
+        emailSubject: `Task Manager - Cap nhat cong viec: ${task.title}`,
+      });
+    }
+
     console.log("UPDATE TASK SUCCESS:", task._id.toString());
     console.log("=================================\n");
 
@@ -1046,6 +1203,9 @@ exports.updateTaskAccess = async (req, res) => {
         message: "Khong tim thay cong viec.",
       });
     }
+
+    const previousAssignedIds = getAssignedIds(task);
+    const previousSharedIds = getSharedIds(task);
 
     console.log("TASK ID trong MongoDB:", task._id.toString());
     console.log("TASK OWNER:", getUserId(task.createdBy));
@@ -1207,6 +1367,31 @@ exports.updateTaskAccess = async (req, res) => {
     }
 
     await task.save();
+
+    const currentAssignedIds = getAssignedIds(task);
+    const currentSharedIds = getSharedIds(task);
+    const newlyAssignedIds = currentAssignedIds.filter((id) => !previousAssignedIds.includes(id));
+    const newlySharedIds = currentSharedIds.filter((id) => !previousSharedIds.includes(id));
+
+    await notifyTaskUsers({
+      userIds: newlyAssignedIds,
+      actorId: userId,
+      task,
+      type: "task_assigned",
+      title: "Ban duoc giao cong viec moi",
+      message: `Ban vua duoc giao cong viec: ${task.title}`,
+      emailSubject: `Task Manager - Ban duoc giao: ${task.title}`,
+    });
+
+    await notifyTaskUsers({
+      userIds: newlySharedIds,
+      actorId: userId,
+      task,
+      type: "task_shared",
+      title: "Co nguoi chia se cong viec voi ban",
+      message: `Ban vua duoc chia se cong viec: ${task.title}`,
+      emailSubject: `Task Manager - Cong viec duoc chia se: ${task.title}`,
+    });
 
     console.log("UPDATE TASK ACCESS SUCCESS:", task._id.toString());
     console.log("========================================\n");

@@ -420,4 +420,80 @@ class ApiService {
 
     _decode(response);
   }
+
+
+  // =====================================================
+  // THÔNG BÁO
+  // =====================================================
+
+  // Lấy danh sách thông báo
+  static Future<Map<String, dynamic>> getNotifications({
+    int page = 1,
+    int limit = 20,
+  }) async {
+    final uri = Uri.parse('$baseUrl/api/notifications').replace(
+      queryParameters: {
+        'page': page.toString(),
+        'limit': limit.toString(),
+      },
+    );
+
+    final response = await http
+        .get(uri, headers: await _headers(auth: true))
+        .timeout(const Duration(seconds: 20));
+
+    final data = _decode(response);
+
+    if (data is! Map) {
+      throw ApiException('Dữ liệu thông báo không hợp lệ');
+    }
+
+    return Map<String, dynamic>.from(data);
+  }
+
+  // Đếm thông báo chưa đọc
+  static Future<int> getUnreadNotificationCount() async {
+    final response = await http
+        .get(
+      Uri.parse('$baseUrl/api/notifications/unread-count'),
+      headers: await _headers(auth: true),
+    )
+        .timeout(const Duration(seconds: 20));
+
+    final data = _decode(response);
+
+    if (data is Map) {
+      return int.tryParse(
+        (data['unreadCount'] ?? data['count'] ?? 0).toString(),
+      ) ??
+          0;
+    }
+
+    return 0;
+  }
+
+  // Đánh dấu một thông báo đã đọc
+  static Future<void> markNotificationAsRead(String id) async {
+    final response = await http
+        .put(
+      Uri.parse('$baseUrl/api/notifications/$id/read'),
+      headers: await _headers(auth: true),
+    )
+        .timeout(const Duration(seconds: 20));
+
+    _decode(response);
+  }
+
+  // Đánh dấu tất cả thông báo đã đọc
+  static Future<void> markAllNotificationsAsRead() async {
+    final response = await http
+        .put(
+      Uri.parse('$baseUrl/api/notifications/read-all'),
+      headers: await _headers(auth: true),
+    )
+        .timeout(const Duration(seconds: 20));
+
+    _decode(response);
+  }
+
 }
