@@ -5,7 +5,45 @@ const { createNotification } = require("./notificationService");
 
 let isRunning = false;
 
-// Chuyen ObjectId hoac User document thanh chuoi ID
+const TIME_ZONE = "Asia/Ho_Chi_Minh";
+
+// Lấy ngày hiện tại theo múi giờ Việt Nam: YYYY-MM-DD
+function getVietnamDateString(date = new Date()) {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: TIME_ZONE,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(date);
+
+  const values = {};
+
+  for (const part of parts) {
+    values[part.type] = part.value;
+  }
+
+  return `${values.year}-${values.month}-${values.day}`;
+}
+
+// Lấy ngày đến hạn theo ngày lịch lưu trong MongoDB.
+// Các ngày hạn của dự án hiện được lưu dưới dạng ngày UTC.
+function getDueDateString(dueDate) {
+  if (!dueDate) return null;
+
+  const date = new Date(dueDate);
+
+  if (Number.isNaN(date.getTime())) {
+    return null;
+  }
+
+  return [
+    date.getUTCFullYear(),
+    String(date.getUTCMonth() + 1).padStart(2, "0"),
+    String(date.getUTCDate()).padStart(2, "0"),
+  ].join("-");
+}
+
+// Chuyển ObjectId hoặc User document thành chuỗi ID
 function getId(value) {
   if (!value) return null;
 
@@ -16,7 +54,7 @@ function getId(value) {
   return value.toString();
 }
 
-// Ma hoa HTML de tranh loi khi tieu de co ky tu dac biet
+// Mã hóa HTML để tránh lỗi khi tiêu đề có ký tự đặc biệt
 function escapeHtml(value) {
   return String(value || "")
     .replace(/&/g, "&amp;")
@@ -26,7 +64,7 @@ function escapeHtml(value) {
     .replace(/'/g, "&#039;");
 }
 
-// Lay danh sach nguoi can nhan nhac han
+// Lấy danh sách người cần nhận nhắc hạn
 function getReminderRecipients(task) {
   const users = [
     task.createdBy,
@@ -48,12 +86,103 @@ function getReminderRecipients(task) {
   return [...uniqueUsers.values()];
 }
 
-// Gui thong bao va email nhac han
+// =====================================================
+// TỰ ĐỘNG CẬP NHẬT TRẠNG THÁI QUÁ HẠN
+// =====================================================
+
+async function checkOverdueTasks() {
+  try {
+    const today = getVietnamDateString();
+
+    const tasks = await Task.find({
+      dueDate: { $ne: null },
+      status: { $in: ["todo", "in-progress", "overdue"] },
+    });
+
+    let overdueCount = 0;
+    let restoredCount = 0;
+
+    for (const task of tasks) {
+      const dueDate = getDueDateString(task.dueDate);
+
+      if (!dueDate) continue;
+
+      // Công việc đã qua ngày đến hạn
+      if (dueDate < today && task.status !== "overdue") {
+        const previousStatus =
+          task.status === "todo" || task.status === "in-progress"
+            ? task.status
+            : "todo";
+
+        const result = await Task.updateOne(
+          {
+            _id: task._id,
+            status: task.status,
+            dueDate: task.dueDate,
+          },
+          {
+            $set: {
+              status: "overdue",
+              previousStatus,
+            },
+          },
+        );
+
+        if (result.modifiedCount > 0) {
+          overdueCount++;
+
+          console.log(`Cong viec da qua han: ${task.title}`);
+        }
+      }
+
+      // Công việc đã được gia hạn: khôi phục trạng thái cũ
+      else if (dueDate >= today && task.status === "overdue") {
+        const restoredStatus =
+          task.previousStatus === "in-progress" ? "in-progress" : "todo";
+
+        const result = await Task.updateOne(
+          {
+            _id: task._id,
+            status: "overdue",
+            dueDate: task.dueDate,
+          },
+          {
+            $set: {
+              status: restoredStatus,
+            },
+            $unset: {
+              previousStatus: "",
+            },
+          },
+        );
+
+        if (result.modifiedCount > 0) {
+          restoredCount++;
+
+          console.log(`Da khoi phuc trang thai cong viec: ${task.title}`);
+        }
+      }
+    }
+
+    if (overdueCount > 0 || restoredCount > 0) {
+      console.log(
+        `Cap nhat qua han: ${overdueCount}, khoi phuc: ${restoredCount}`,
+      );
+    }
+  } catch (error) {
+    console.error("Loi kiem tra cong viec qua han:", error.message);
+  }
+}
+
+// =====================================================
+// GỬI THÔNG BÁO VÀ EMAIL NHẮC HẠN
+// =====================================================
+
 async function sendReminderForTask(task) {
   const recipients = getReminderRecipients(task);
 
   const dueDateText = new Date(task.dueDate).toLocaleString("vi-VN", {
-    timeZone: "Asia/Ho_Chi_Minh",
+    timeZone: TIME_ZONE,
   });
 
   const safeTitle = escapeHtml(task.title);
@@ -111,7 +240,7 @@ async function sendReminderForTask(task) {
   }
 }
 
-// Kiem tra cac cong viec sap den han
+// Kiểm tra các công việc sắp đến hạn
 async function checkDueDateReminders() {
   if (isRunning) {
     return;
@@ -120,13 +249,16 @@ async function checkDueDateReminders() {
   isRunning = true;
 
   try {
+    // Cập nhật trạng thái quá hạn trước
+    await checkOverdueTasks();
+
     const now = new Date();
 
-    // Moc thoi gian 24 gio ke tu hien tai
+    // Mốc thời gian 24 giờ kể từ hiện tại
     const next24Hours = new Date(now.getTime() + 24 * 60 * 60 * 1000);
 
     const tasks = await Task.find({
-      status: { $ne: "completed" },
+      status: { $nin: ["completed", "overdue"] },
 
       dueDate: {
         $ne: null,
@@ -134,7 +266,7 @@ async function checkDueDateReminders() {
         $lte: next24Hours,
       },
 
-      // Chi nhac neu ngay den han chua duoc gui nhac
+      // Chỉ nhắc nếu ngày đến hạn chưa được gửi nhắc
       $expr: {
         $ne: ["$reminderSentForDueDate", "$dueDate"],
       },
@@ -154,9 +286,7 @@ async function checkDueDateReminders() {
       try {
         await sendReminderForTask(task);
 
-        // Chi danh dau sau khi da xu ly xong cong viec nay.
-        // Dieu kien dueDate giup khong ghi de neu ngay han
-        // vua duoc thay doi trong luc dang gui email.
+        // Chỉ đánh dấu sau khi đã xử lý xong công việc này.
         await Task.updateOne(
           {
             _id: task._id,
@@ -182,14 +312,14 @@ async function checkDueDateReminders() {
   }
 }
 
-// Khoi dong bo lap lich
+// Khởi động bộ lập lịch
 function startReminderScheduler() {
   console.log("Reminder Scheduler da khoi dong.");
 
-  // Kiem tra ngay khi server khoi dong
+  // Kiểm tra ngay khi server khởi động
   checkDueDateReminders();
 
-  // Sau do kiem tra moi 5 phut
+  // Sau đó kiểm tra mỗi 5 phút
   cron.schedule("*/5 * * * *", () => {
     checkDueDateReminders();
   });
@@ -198,4 +328,5 @@ function startReminderScheduler() {
 module.exports = {
   startReminderScheduler,
   checkDueDateReminders,
+  checkOverdueTasks,
 };

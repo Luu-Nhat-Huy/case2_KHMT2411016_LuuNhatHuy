@@ -1,12 +1,50 @@
 const mongoose = require("mongoose");
 const Task = require("../models/task");
+const TaskActivity = require("../models/taskActivity");
+const { recordTaskActivity } = require("../services/taskActivityService");
 const User = require("../models/user");
 const { sendEmail } = require("../services/emailService");
 const { createNotification } = require("../services/notificationService");
+const { checkOverdueTasks } = require("../services/reminderScheduler");
 
 // =====================================================
 // HÀM HỖ TRỢ
 // =====================================================
+
+const TIME_ZONE = "Asia/Ho_Chi_Minh";
+
+function getVietnamDateString(date = new Date()) {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: TIME_ZONE,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(date);
+
+  const values = {};
+
+  for (const part of parts) {
+    values[part.type] = part.value;
+  }
+
+  return `${values.year}-${values.month}-${values.day}`;
+}
+
+function getDueDateString(dueDate) {
+  if (!dueDate) return null;
+
+  const date = new Date(dueDate);
+
+  if (Number.isNaN(date.getTime())) {
+    return null;
+  }
+
+  return [
+    date.getUTCFullYear(),
+    String(date.getUTCMonth() + 1).padStart(2, "0"),
+    String(date.getUTCDate()).padStart(2, "0"),
+  ].join("-");
+}
 
 function getCurrentUserId(req) {
   return req.user?.id || req.user?._id || null;
@@ -27,7 +65,6 @@ function getUserId(value) {
   return value.toString();
 }
 
-// Những công việc người dùng có quyền truy cập
 function accessibleQuery(userId) {
   return {
     $or: [
@@ -40,7 +77,18 @@ function accessibleQuery(userId) {
   };
 }
 
-// Lấy đầy đủ thông tin người dùng trong công việc
+function assignedQuery(userId) {
+  return {
+    $or: [{ assignedTo: userId }, { assignedUsers: userId }],
+  };
+}
+
+function responsibleQuery(userId) {
+  return {
+    primaryAssignee: userId,
+  };
+}
+
 function populateTask(query) {
   return query
     .populate("createdBy", "fullName email")
@@ -50,7 +98,6 @@ function populateTask(query) {
     .populate("sharedWith.user", "fullName email");
 }
 
-// Kiểm tra ngày
 function validateDates(startDate, dueDate) {
   if (startDate) {
     const start = new Date(startDate);
@@ -80,7 +127,6 @@ function validateDates(startDate, dueDate) {
   return null;
 }
 
-// Kiểm tra trạng thái và độ ưu tiên
 function validateTaskFields(body) {
   const allowedStatus = ["todo", "in-progress", "completed"];
   const allowedPriority = ["low", "medium", "high"];
@@ -96,7 +142,6 @@ function validateTaskFields(body) {
   return null;
 }
 
-// Chuẩn hóa danh sách chia sẻ
 function normalizeSharedWith(sharedWith) {
   if (!Array.isArray(sharedWith)) {
     return null;
@@ -126,7 +171,6 @@ function normalizeSharedWith(sharedWith) {
   });
 }
 
-// Kiểm tra danh sách ID người dùng có tồn tại
 async function validateUserIds(ids) {
   if (!Array.isArray(ids)) {
     return false;
@@ -145,7 +189,6 @@ async function validateUserIds(ids) {
   return count === uniqueIds.length;
 }
 
-// Lấy danh sách ID người được giao
 function getAssignedIds(task) {
   const ids = (task.assignedUsers || []).map(getUserId).filter(Boolean);
 
@@ -168,13 +211,30 @@ function getAssignedIds(task) {
   return [...new Set(ids)];
 }
 
-// Lấy danh sách ID người được chia sẻ công việc
 function getSharedIds(task) {
-  return [...new Set((task.sharedWith || []).map((item) => getUserId(item.user)).filter(Boolean))];
+  return [
+    ...new Set(
+      (task.sharedWith || [])
+        .map((item) => getUserId(item.user))
+        .filter(Boolean),
+    ),
+  ];
 }
 
-// Tạo thông báo trong ứng dụng và gửi email cho từng người nhận.
-// Lỗi gửi thông báo/email không làm thất bại thao tác công việc đã lưu.
+function getSharedActivityData(task) {
+  return (task.sharedWith || [])
+    .map((item) => ({
+      user: getUserId(item.user),
+      permission: item.permission || "viewer",
+    }))
+    .filter((item) => item.user)
+    .sort((a, b) => a.user.localeCompare(b.user));
+}
+
+function hasActivityChanges(oldValue, newValue) {
+  return JSON.stringify(oldValue) !== JSON.stringify(newValue);
+}
+
 async function notifyTaskUsers({
   userIds = [],
   actorId,
@@ -186,55 +246,77 @@ async function notifyTaskUsers({
 }) {
   try {
     const actor = actorId ? actorId.toString() : null;
-    const recipients = [...new Set(userIds.map((id) => getUserId(id)).filter(Boolean))]
-      .filter((id) => id !== actor);
+
+    const recipients = [
+      ...new Set(userIds.map((id) => getUserId(id)).filter(Boolean)),
+    ].filter((id) => id !== actor);
 
     if (!recipients.length) return;
 
-    const users = await User.find({ _id: { $in: recipients } }).select("_id fullName email");
+    const users = await User.find({
+      _id: { $in: recipients },
+    }).select("_id fullName email");
 
-    await Promise.all(users.map(async (user) => {
-      const recipientId = user._id.toString();
+    await Promise.all(
+      users.map(async (user) => {
+        const recipientId = user._id.toString();
 
-      try {
-        await createNotification({
-          recipient: user._id,
-          sender: actorId || null,
-          task: task?._id || task || null,
-          type: type || "other",
-          title,
-          message,
-        });
-      } catch (notificationError) {
-        console.error(`Khong tao duoc thong bao cho ${recipientId}:`, notificationError.message);
-      }
+        try {
+          await createNotification({
+            recipient: user._id,
+            sender: actorId || null,
+            task: task?._id || task || null,
+            type: type || "other",
+            title,
+            message,
+          });
+        } catch (notificationError) {
+          console.error(
+            `Khong tao duoc thong bao cho ${recipientId}:`,
+            notificationError.message,
+          );
+        }
 
-      if (user.email) {
-        const safeName = String(user.fullName || "ban").replace(/[&<>\"']/g, (char) => ({
-          "&": "&amp;", "<": "&lt;", ">": "&gt;", '\"': "&quot;", "'": "&#39;",
-        }[char]));
-        const safeMessage = String(message || "").replace(/[&<>\"']/g, (char) => ({
-          "&": "&amp;", "<": "&lt;", ">": "&gt;", '\"': "&quot;", "'": "&#39;",
-        }[char]));
-        const safeTitle = String(task?.title || "Task Manager").replace(/[&<>\"']/g, (char) => ({
-          "&": "&amp;", "<": "&lt;", ">": "&gt;", '\"': "&quot;", "'": "&#39;",
-        }[char]));
+        if (user.email) {
+          const escapeHtml = (value) =>
+            String(value || "").replace(
+              /[&<>"']/g,
+              (char) =>
+                ({
+                  "&": "&amp;",
+                  "<": "&lt;",
+                  ">": "&gt;",
+                  '"': "&quot;",
+                  "'": "&#39;",
+                })[char],
+            );
 
-        await sendEmail({
-          to: user.email,
-          subject: emailSubject || "Task Manager - Thong bao moi",
-          type: type || "other",
-          task: task?._id || task || null,
-          html: `<div style="font-family:Arial,sans-serif;line-height:1.6"><h2>Task Manager</h2><p>Xin chao ${safeName},</p><p>${safeMessage}</p><p><strong>Cong viec:</strong> ${safeTitle}</p><p>Hay mo ung dung Task Manager de xem chi tiet.</p></div>`,
-        });
-      }
-    }));
+          const safeName = escapeHtml(user.fullName || "ban");
+          const safeMessage = escapeHtml(message || "");
+          const safeTitle = escapeHtml(task?.title || "Task Manager");
+
+          try {
+            await sendEmail({
+              to: user.email,
+              subject: emailSubject || "Task Manager - Thong bao moi",
+              type: type || "other",
+              task: task?._id || task || null,
+              html: `<div style="font-family:Arial,sans-serif;line-height:1.6"><h2>Task Manager</h2><p>Xin chao ${safeName},</p><p>${safeMessage}</p><p><strong>Cong viec:</strong> ${safeTitle}</p><p>Hay mo ung dung Task Manager de xem chi tiet.</p></div>`,
+            });
+          } catch (emailError) {
+            console.error(
+              `Khong gui duoc email cho ${recipientId}:`,
+              emailError.message,
+            );
+          }
+        }
+      }),
+    );
   } catch (error) {
     console.error("Loi xu ly thong bao cong viec:", error.message);
   }
 }
 
-// Kiểm tra người dùng có phải Editor được chia sẻ không
 function isTaskEditor(task, userId) {
   return (task.sharedWith || []).some((item) => {
     return (
@@ -243,7 +325,6 @@ function isTaskEditor(task, userId) {
   });
 }
 
-// Kiểm tra quyền chia sẻ hợp lệ
 function validateSharedPermissions(sharedList) {
   if (!Array.isArray(sharedList)) {
     return false;
@@ -257,6 +338,59 @@ function validateSharedPermissions(sharedList) {
     );
   });
 }
+
+// =====================================================
+// LẤY LỊCH SỬ HOẠT ĐỘNG
+// =====================================================
+
+exports.getTaskActivities = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const userId = getCurrentUserId(req);
+
+    if (!userId) {
+      return res.status(401).json({
+        message: "Khong xac dinh duoc nguoi dung dang nhap.",
+      });
+    }
+
+    if (!isValidId(id)) {
+      return res.status(400).json({
+        message: "ID cong viec khong hop le.",
+      });
+    }
+
+    const task = await Task.findOne({
+      _id: id,
+      ...accessibleQuery(userId),
+    });
+
+    if (!task) {
+      return res.status(404).json({
+        message: "Khong tim thay cong viec hoac ban khong co quyen truy cap.",
+      });
+    }
+
+    const activities = await TaskActivity.find({
+      taskId: id,
+    })
+      .populate("actor", "fullName email")
+      .sort({ createdAt: -1 });
+
+    return res.status(200).json({
+      success: true,
+      count: activities.length,
+      activities,
+    });
+  } catch (error) {
+    console.error("Get task activities error:", error);
+
+    return res.status(500).json({
+      message: "Loi khi lay lich su hoat dong.",
+      error: error.message,
+    });
+  }
+};
 
 // =====================================================
 // LẤY DANH SÁCH NGƯỜI DÙNG
@@ -334,7 +468,6 @@ exports.createTask = async (req, res) => {
       });
     }
 
-    // Danh sách người được giao
     const assignedIds = Array.isArray(assignedUsers)
       ? assignedUsers.map(getUserId).filter(Boolean)
       : [];
@@ -349,7 +482,6 @@ exports.createTask = async (req, res) => {
 
     const uniqueAssignedIds = [...new Set(assignedIds)];
 
-    // Danh sách chia sẻ
     const normalizedShared = normalizeSharedWith(sharedWith || []);
 
     if (!normalizedShared) {
@@ -412,14 +544,10 @@ exports.createTask = async (req, res) => {
       priority: priority || "medium",
       startDate: startDate || null,
       dueDate: dueDate || null,
-
       createdBy: userId,
-
       assignedTo: assignedTo || null,
       assignedUsers: uniqueAssignedIds,
-
       primaryAssignee: selectedPrimary || null,
-
       sharedWith: normalizedShared.map((item) => ({
         user: item.user,
         permission: item.permission,
@@ -446,6 +574,13 @@ exports.createTask = async (req, res) => {
       title: "Co nguoi chia se cong viec voi ban",
       message: `Ban vua duoc chia se cong viec: ${task.title}`,
       emailSubject: `Task Manager - Cong viec duoc chia se: ${task.title}`,
+    });
+
+    await recordTaskActivity({
+      task,
+      actor: userId,
+      action: "created",
+      description: `Đã tạo công việc "${task.title}".`,
     });
 
     return res.status(201).json({
@@ -477,6 +612,9 @@ exports.getTasks = async (req, res) => {
       });
     }
 
+    // Đồng bộ trạng thái quá hạn trước khi lọc và thống kê.
+    await checkOverdueTasks();
+
     const {
       view,
       type,
@@ -491,41 +629,26 @@ exports.getTasks = async (req, res) => {
 
     const selectedView = view || type || "all";
 
-    // -------------------------------------------------
-    // 1. PHÂN LOẠI THEO VAI TRÒ
-    // -------------------------------------------------
-
     let roleQuery = {};
 
     switch (selectedView) {
-      // Công việc do người dùng tạo
       case "created":
-        roleQuery = {
-          createdBy: userId,
-        };
+        roleQuery = { createdBy: userId };
         break;
 
-      // Công việc người dùng được giao phụ trách
       case "assigned":
       case "received":
+        roleQuery = assignedQuery(userId);
+        break;
+
       case "responsible":
-        roleQuery = {
-          $or: [
-            { assignedTo: userId },
-            { assignedUsers: userId },
-            { primaryAssignee: userId },
-          ],
-        };
+        roleQuery = responsibleQuery(userId);
         break;
 
-      // Công việc được người khác chia sẻ
       case "shared":
-        roleQuery = {
-          "sharedWith.user": userId,
-        };
+        roleQuery = { "sharedWith.user": userId };
         break;
 
-      // Tất cả công việc có quyền truy cập
       case "all":
       default:
         roleQuery = accessibleQuery(userId);
@@ -534,11 +657,7 @@ exports.getTasks = async (req, res) => {
 
     const conditions = [roleQuery];
 
-    // -------------------------------------------------
-    // 2. LỌC TRẠNG THÁI
-    // -------------------------------------------------
-
-    const allowedStatus = ["todo", "in-progress", "completed"];
+    const allowedStatus = ["todo", "in-progress", "completed", "overdue"];
 
     if (status && status !== "all") {
       if (!allowedStatus.includes(status)) {
@@ -549,10 +668,6 @@ exports.getTasks = async (req, res) => {
 
       conditions.push({ status });
     }
-
-    // -------------------------------------------------
-    // 3. LỌC ĐỘ ƯU TIÊN
-    // -------------------------------------------------
 
     const allowedPriority = ["low", "medium", "high"];
 
@@ -565,10 +680,6 @@ exports.getTasks = async (req, res) => {
 
       conditions.push({ priority });
     }
-
-    // -------------------------------------------------
-    // 4. LỌC NGƯỜI PHỤ TRÁCH
-    // -------------------------------------------------
 
     if (assignee && assignee !== "all") {
       if (!isValidId(assignee)) {
@@ -586,27 +697,13 @@ exports.getTasks = async (req, res) => {
       });
     }
 
-    // -------------------------------------------------
-    // 5. TÌM KIẾM
-    // -------------------------------------------------
-
     if (search && search.trim()) {
       const safeSearch = search.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
       conditions.push({
         $or: [
-          {
-            title: {
-              $regex: safeSearch,
-              $options: "i",
-            },
-          },
-          {
-            description: {
-              $regex: safeSearch,
-              $options: "i",
-            },
-          },
+          { title: { $regex: safeSearch, $options: "i" } },
+          { description: { $regex: safeSearch, $options: "i" } },
         ],
       });
     }
@@ -614,10 +711,6 @@ exports.getTasks = async (req, res) => {
     const query = {
       $and: conditions,
     };
-
-    // -------------------------------------------------
-    // 6. SẮP XẾP
-    // -------------------------------------------------
 
     let selectedSort = sortBy || sort || "createdAt";
 
@@ -651,28 +744,26 @@ exports.getTasks = async (req, res) => {
         return (rankA - rankB) * sortOrder;
       });
     } else {
-      const sortOption = {
-        [selectedSort]: sortOrder,
-      };
-
-      tasks = await populateTask(Task.find(query).sort(sortOption));
+      tasks = await populateTask(
+        Task.find(query).sort({
+          [selectedSort]: sortOrder,
+        }),
+      );
     }
 
-    // -------------------------------------------------
-    // 7. THỐNG KÊ TIẾN ĐỘ
-    // -------------------------------------------------
-
-    // Thống kê dựa trên toàn bộ công việc người dùng
-    // có quyền truy cập, không phụ thuộc bộ lọc hiện tại.
-
+    // THỐNG KÊ
     const allAccessibleQuery = accessibleQuery(userId);
+    const assignedTasksQuery = assignedQuery(userId);
+    const responsibleTasksQuery = responsibleQuery(userId);
 
     const [
       totalTasks,
       todoTasks,
       inProgressTasks,
       completedTasks,
+      overdueTasks,
       createdCount,
+      assignedCount,
       responsibleCount,
       sharedCount,
     ] = await Promise.all([
@@ -691,20 +782,16 @@ exports.getTasks = async (req, res) => {
       }),
 
       Task.countDocuments({
-        createdBy: userId,
+        $and: [allAccessibleQuery, { status: "overdue" }],
       }),
 
-      Task.countDocuments({
-        $or: [
-          { assignedTo: userId },
-          { assignedUsers: userId },
-          { primaryAssignee: userId },
-        ],
-      }),
+      Task.countDocuments({ createdBy: userId }),
 
-      Task.countDocuments({
-        "sharedWith.user": userId,
-      }),
+      Task.countDocuments(assignedTasksQuery),
+
+      Task.countDocuments(responsibleTasksQuery),
+
+      Task.countDocuments({ "sharedWith.user": userId }),
     ]);
 
     const completionRate =
@@ -715,16 +802,13 @@ exports.getTasks = async (req, res) => {
       todo: todoTasks,
       inProgress: inProgressTasks,
       completed: completedTasks,
+      overdue: overdueTasks,
       completionRate,
-
       created: createdCount,
+      assigned: assignedCount,
       responsible: responsibleCount,
       shared: sharedCount,
     };
-
-    // -------------------------------------------------
-    // 8. TRẢ KẾT QUẢ
-    // -------------------------------------------------
 
     return res.status(200).json({
       success: true,
@@ -741,7 +825,6 @@ exports.getTasks = async (req, res) => {
     });
   }
 };
-
 // =====================================================
 // XEM CHI TIẾT CÔNG VIỆC
 // =====================================================
@@ -792,7 +875,6 @@ exports.getTaskById = async (req, res) => {
 
 // =====================================================
 // CẬP NHẬT CÔNG VIỆC
-//
 // OWNER: Sửa nội dung, phân công, chia sẻ
 // EDITOR: Chỉ sửa nội dung
 // ASSIGNEE: Chỉ cập nhật trạng thái
@@ -831,12 +913,37 @@ exports.updateTask = async (req, res) => {
       });
     }
 
+    // Lưu dữ liệu cũ để ghi lịch sử
     const previousStatus = task.status;
     const previousTitle = task.title;
     const previousDescription = task.description;
     const previousPriority = task.priority;
-    const previousStartDate = task.startDate ? new Date(task.startDate).getTime() : null;
-    const previousDueDate = task.dueDate ? new Date(task.dueDate).getTime() : null;
+
+    const previousStartDateValue = task.startDate
+      ? new Date(task.startDate).toISOString()
+      : null;
+
+    const previousDueDateValue = task.dueDate
+      ? new Date(task.dueDate).toISOString()
+      : null;
+
+    const previousAssignedUsers = getAssignedIds(task);
+    const previousSharedUsers = getSharedIds(task);
+    const previousPrimaryAssignee = getUserId(task.primaryAssignee);
+
+    const previousSharedPermissions = (task.sharedWith || []).map((item) => ({
+      user: getUserId(item.user),
+      permission: item.permission,
+    }));
+
+    const previousStartDate = task.startDate
+      ? new Date(task.startDate).getTime()
+      : null;
+
+    const previousDueDate = task.dueDate
+      ? new Date(task.dueDate).getTime()
+      : null;
+
     const previousAssignedIds = getAssignedIds(task);
     const previousSharedIds = getSharedIds(task);
 
@@ -878,10 +985,7 @@ exports.updateTask = async (req, res) => {
     const canEditContent = isOwner || isEditor;
     const canManageAccess = isOwner;
 
-    // -------------------------------------------------
     // 1. SỬA NỘI DUNG CÔNG VIỆC
-    // -------------------------------------------------
-
     if (canEditContent) {
       const allowedFields = [
         "title",
@@ -942,10 +1046,7 @@ exports.updateTask = async (req, res) => {
       update.status = body.status;
     }
 
-    // -------------------------------------------------
     // 2. CHỈ OWNER QUẢN LÝ NGƯỜI ĐƯỢC GIAO
-    // -------------------------------------------------
-
     let nextAssignedIds = getAssignedIds(task);
 
     if (canManageAccess) {
@@ -1019,10 +1120,7 @@ exports.updateTask = async (req, res) => {
       }
     }
 
-    // -------------------------------------------------
     // 3. CHỈ OWNER QUẢN LÝ DANH SÁCH CHIA SẺ
-    // -------------------------------------------------
-
     if (canManageAccess && body.sharedWith !== undefined) {
       const normalizedShared = normalizeSharedWith(body.sharedWith);
 
@@ -1082,16 +1180,224 @@ exports.updateTask = async (req, res) => {
       }));
     }
 
-    // Editor không được cập nhật danh sách phân công
-    // hoặc danh sách chia sẻ.
+    // =================================================
+    // 4. ÁP DỤNG THAY ĐỔI VÀ ĐỒNG BỘ TRẠNG THÁI QUÁ HẠN
+    // =================================================
+
     Object.assign(task, update);
+
+    // Nếu người dùng chủ động đổi trạng thái,
+    // xóa trạng thái được lưu trước khi quá hạn.
+    if (update.status !== undefined) {
+      task.previousStatus = null;
+    }
+
+    const today = getVietnamDateString();
+    const dueDateString = getDueDateString(task.dueDate);
+
+    // Trường hợp công việc đang quá hạn:
+    // Nếu đã gia hạn sang hôm nay/tương lai hoặc bỏ ngày hết hạn,
+    // khôi phục trạng thái trước khi quá hạn.
+    if (task.status === "overdue") {
+      if (!dueDateString || dueDateString >= today) {
+        task.status =
+          task.previousStatus === "in-progress" ? "in-progress" : "todo";
+
+        task.previousStatus = null;
+      }
+    } else if (
+      // Công việc chưa hoàn thành và hạn đã qua:
+      // tự động chuyển sang overdue.
+      task.status !== "completed" &&
+      ["todo", "in-progress"].includes(task.status) &&
+      dueDateString &&
+      dueDateString < today
+    ) {
+      task.previousStatus = task.status;
+      task.status = "overdue";
+    }
+
+    // Công việc hoàn thành không được giữ previousStatus.
+    if (task.status === "completed") {
+      task.previousStatus = null;
+    }
 
     await task.save();
 
+    // =================================================
+    // 5. GHI LỊCH SỬ CẬP NHẬT CÔNG VIỆC
+    // =================================================
+
     const currentAssignedIds = getAssignedIds(task);
     const currentSharedIds = getSharedIds(task);
-    const newlyAssignedIds = currentAssignedIds.filter((id) => !previousAssignedIds.includes(id));
-    const newlySharedIds = currentSharedIds.filter((id) => !previousSharedIds.includes(id));
+
+    // 5.1. Ghi nhận thay đổi nội dung
+    const contentChanges = [];
+
+    if (previousTitle !== task.title) {
+      contentChanges.push({
+        field: "title",
+        oldValue: previousTitle,
+        newValue: task.title,
+      });
+    }
+
+    if (previousDescription !== task.description) {
+      contentChanges.push({
+        field: "description",
+        oldValue: previousDescription,
+        newValue: task.description,
+      });
+    }
+
+    if (previousPriority !== task.priority) {
+      contentChanges.push({
+        field: "priority",
+        oldValue: previousPriority,
+        newValue: task.priority,
+      });
+    }
+
+    const currentStartDateValue = task.startDate
+      ? new Date(task.startDate).toISOString()
+      : null;
+
+    const currentDueDateValue = task.dueDate
+      ? new Date(task.dueDate).toISOString()
+      : null;
+
+    if (previousStartDateValue !== currentStartDateValue) {
+      contentChanges.push({
+        field: "startDate",
+        oldValue: previousStartDateValue,
+        newValue: currentStartDateValue,
+      });
+    }
+
+    if (previousDueDateValue !== currentDueDateValue) {
+      contentChanges.push({
+        field: "dueDate",
+        oldValue: previousDueDateValue,
+        newValue: currentDueDateValue,
+      });
+    }
+
+    // 5.2. Nếu đổi trạng thái, ghi riêng status_changed
+    if (previousStatus !== task.status) {
+      await recordTaskActivity({
+        task,
+        actor: userId,
+        action: "status_changed",
+        description: `Đã thay đổi trạng thái công việc từ "${previousStatus}" thành "${task.status}".`,
+        changes: [
+          {
+            field: "status",
+            oldValue: previousStatus,
+            newValue: task.status,
+          },
+        ],
+      });
+    }
+
+    // 5.3. Nếu có thay đổi nội dung khác, ghi updated
+    if (contentChanges.length > 0) {
+      await recordTaskActivity({
+        task,
+        actor: userId,
+        action: "updated",
+        description: `Đã cập nhật thông tin công việc "${task.title}".`,
+        changes: contentChanges,
+      });
+    }
+
+    // 5.4. Ghi nhận thay đổi người được giao và người phụ trách chính
+    const assignmentChanges = [];
+
+    if (
+      hasActivityChanges(
+        [...previousAssignedUsers].sort(),
+        [...currentAssignedIds].sort(),
+      )
+    ) {
+      assignmentChanges.push({
+        field: "assignedUsers",
+        oldValue: previousAssignedUsers,
+        newValue: currentAssignedIds,
+      });
+    }
+
+    const currentPrimaryAssignee = getUserId(task.primaryAssignee);
+
+    if (previousPrimaryAssignee !== currentPrimaryAssignee) {
+      assignmentChanges.push({
+        field: "primaryAssignee",
+        oldValue: previousPrimaryAssignee,
+        newValue: currentPrimaryAssignee,
+      });
+    }
+
+    if (assignmentChanges.length > 0) {
+      await recordTaskActivity({
+        task,
+        actor: userId,
+        action: "assigned",
+        description: `Đã thay đổi phân công công việc "${task.title}".`,
+        changes: assignmentChanges,
+      });
+    }
+
+    // 5.5. Ghi nhận thay đổi danh sách chia sẻ
+    const currentSharedActivityData = getSharedActivityData(task);
+
+    const previousSharedActivityData = previousSharedPermissions
+      .filter((item) => item.user)
+      .sort((a, b) => a.user.localeCompare(b.user));
+
+    const sharedMembershipChanged = hasActivityChanges(
+      [...previousSharedUsers].sort(),
+      [...currentSharedIds].sort(),
+    );
+
+    if (sharedMembershipChanged) {
+      await recordTaskActivity({
+        task,
+        actor: userId,
+        action: "shared",
+        description: `Đã thay đổi danh sách chia sẻ công việc "${task.title}".`,
+        changes: [
+          {
+            field: "sharedWith",
+            oldValue: previousSharedActivityData,
+            newValue: currentSharedActivityData,
+          },
+        ],
+      });
+    } else if (
+      hasActivityChanges(previousSharedActivityData, currentSharedActivityData)
+    ) {
+      await recordTaskActivity({
+        task,
+        actor: userId,
+        action: "access_updated",
+        description: `Đã thay đổi quyền truy cập công việc "${task.title}".`,
+        changes: [
+          {
+            field: "sharedWith.permissions",
+            oldValue: previousSharedActivityData,
+            newValue: currentSharedActivityData,
+          },
+        ],
+      });
+    }
+
+    // 5.6. Xác định người mới được giao và người mới được chia sẻ
+    const newlyAssignedIds = currentAssignedIds.filter(
+      (assignedId) => !previousAssignedIds.includes(assignedId),
+    );
+
+    const newlySharedIds = currentSharedIds.filter(
+      (sharedId) => !previousSharedIds.includes(sharedId),
+    );
 
     await notifyTaskUsers({
       userIds: newlyAssignedIds,
@@ -1113,12 +1419,15 @@ exports.updateTask = async (req, res) => {
       emailSubject: `Task Manager - Cong viec duoc chia se: ${task.title}`,
     });
 
+    // 5.7. Gửi thông báo khi hoàn thành hoặc cập nhật nội dung
     const importantInfoChanged =
       previousTitle !== task.title ||
       previousDescription !== task.description ||
       previousPriority !== task.priority ||
-      previousStartDate !== (task.startDate ? new Date(task.startDate).getTime() : null) ||
-      previousDueDate !== (task.dueDate ? new Date(task.dueDate).getTime() : null);
+      previousStartDate !==
+        (task.startDate ? new Date(task.startDate).getTime() : null) ||
+      previousDueDate !==
+        (task.dueDate ? new Date(task.dueDate).getTime() : null);
 
     const relatedUserIds = [
       ...currentAssignedIds,
@@ -1166,7 +1475,6 @@ exports.updateTask = async (req, res) => {
     });
   }
 };
-
 // =====================================================
 // CẬP NHẬT QUYỀN TRUY CẬP
 // CHỈ OWNER ĐƯỢC QUẢN LÝ PHÂN CÔNG / CHIA SẺ
@@ -1206,6 +1514,8 @@ exports.updateTaskAccess = async (req, res) => {
 
     const previousAssignedIds = getAssignedIds(task);
     const previousSharedIds = getSharedIds(task);
+    const previousPrimaryAssignee = getUserId(task.primaryAssignee);
+    const previousSharedActivityData = getSharedActivityData(task);
 
     console.log("TASK ID trong MongoDB:", task._id.toString());
     console.log("TASK OWNER:", getUserId(task.createdBy));
@@ -1227,10 +1537,7 @@ exports.updateTaskAccess = async (req, res) => {
 
     let assignedIds = getAssignedIds(task);
 
-    // -------------------------------------------------
     // 1. DANH SÁCH NGƯỜI ĐƯỢC GIAO
-    // -------------------------------------------------
-
     if (assignedUsers !== undefined) {
       if (!Array.isArray(assignedUsers)) {
         return res.status(400).json({
@@ -1239,7 +1546,6 @@ exports.updateTaskAccess = async (req, res) => {
       }
 
       assignedIds = assignedUsers.map(getUserId).filter(Boolean);
-
       assignedIds = [...new Set(assignedIds)];
 
       if (!(await validateUserIds(assignedIds))) {
@@ -1255,10 +1561,7 @@ exports.updateTaskAccess = async (req, res) => {
       });
     }
 
-    // -------------------------------------------------
     // 2. DANH SÁCH CHIA SẺ
-    // -------------------------------------------------
-
     let normalizedShared = (task.sharedWith || []).map((item) => ({
       user: getUserId(item.user),
       permission: item.permission || "viewer",
@@ -1318,10 +1621,7 @@ exports.updateTaskAccess = async (req, res) => {
       });
     }
 
-    // -------------------------------------------------
     // 3. NGƯỜI PHỤ TRÁCH CHÍNH
-    // -------------------------------------------------
-
     let nextPrimaryAssignee = getUserId(task.primaryAssignee);
 
     if (primaryAssignee !== undefined) {
@@ -1341,10 +1641,7 @@ exports.updateTaskAccess = async (req, res) => {
       });
     }
 
-    // -------------------------------------------------
     // 4. LƯU CẬP NHẬT
-    // -------------------------------------------------
-
     if (assignedUsers !== undefined) {
       task.assignedUsers = assignedIds;
 
@@ -1368,11 +1665,67 @@ exports.updateTaskAccess = async (req, res) => {
 
     await task.save();
 
+    // =================================================
+    // 5. GHI LỊCH SỬ THAY ĐỔI QUYỀN TRUY CẬP
+    // =================================================
+
     const currentAssignedIds = getAssignedIds(task);
     const currentSharedIds = getSharedIds(task);
-    const newlyAssignedIds = currentAssignedIds.filter((id) => !previousAssignedIds.includes(id));
-    const newlySharedIds = currentSharedIds.filter((id) => !previousSharedIds.includes(id));
+    const currentPrimaryAssignee = getUserId(task.primaryAssignee);
+    const currentSharedActivityData = getSharedActivityData(task);
 
+    const newlyAssignedIds = currentAssignedIds.filter(
+      (assignedId) => !previousAssignedIds.includes(assignedId),
+    );
+
+    const newlySharedIds = currentSharedIds.filter(
+      (sharedId) => !previousSharedIds.includes(sharedId),
+    );
+
+    const accessChanges = [];
+
+    if (
+      hasActivityChanges(
+        [...previousAssignedIds].sort(),
+        [...currentAssignedIds].sort(),
+      )
+    ) {
+      accessChanges.push({
+        field: "assignedUsers",
+        oldValue: previousAssignedIds,
+        newValue: currentAssignedIds,
+      });
+    }
+
+    if (previousPrimaryAssignee !== currentPrimaryAssignee) {
+      accessChanges.push({
+        field: "primaryAssignee",
+        oldValue: previousPrimaryAssignee,
+        newValue: currentPrimaryAssignee,
+      });
+    }
+
+    if (
+      hasActivityChanges(previousSharedActivityData, currentSharedActivityData)
+    ) {
+      accessChanges.push({
+        field: "sharedWith",
+        oldValue: previousSharedActivityData,
+        newValue: currentSharedActivityData,
+      });
+    }
+
+    if (accessChanges.length > 0) {
+      await recordTaskActivity({
+        task,
+        actor: userId,
+        action: "access_updated",
+        description: `Đã cập nhật quyền truy cập công việc "${task.title}".`,
+        changes: accessChanges,
+      });
+    }
+
+    // 6. THÔNG BÁO NGƯỜI MỚI ĐƯỢC GIAO
     await notifyTaskUsers({
       userIds: newlyAssignedIds,
       actorId: userId,
@@ -1383,6 +1736,7 @@ exports.updateTaskAccess = async (req, res) => {
       emailSubject: `Task Manager - Ban duoc giao: ${task.title}`,
     });
 
+    // 7. THÔNG BÁO NGƯỜI MỚI ĐƯỢC CHIA SẺ
     await notifyTaskUsers({
       userIds: newlySharedIds,
       actorId: userId,
@@ -1447,6 +1801,13 @@ exports.deleteTask = async (req, res) => {
         message: "Chi chu so huu moi duoc xoa cong viec.",
       });
     }
+
+    await recordTaskActivity({
+      task,
+      actor: userId,
+      action: "deleted",
+      description: `Đã xóa công việc "${task.title}".`,
+    });
 
     await Task.findByIdAndDelete(id);
 

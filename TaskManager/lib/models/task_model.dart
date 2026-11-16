@@ -83,7 +83,6 @@ class TaskModel {
       for (final item in rawShared) {
         if (item is Map) {
           final entry = Map<String, dynamic>.from(item);
-
           shared.add(entry);
         } else if (item is String) {
           shared.add({
@@ -101,7 +100,9 @@ class TaskModel {
 
     final finalAssignedUsers = assigned.isNotEmpty
         ? assigned
-        : (assignedTo == null ? <Map<String, dynamic>>[] : [assignedTo]);
+        : (assignedTo == null
+        ? <Map<String, dynamic>>[]
+        : [assignedTo]);
 
     return TaskModel(
       id: (json['_id'] ?? json['id'] ?? '').toString(),
@@ -118,6 +119,53 @@ class TaskModel {
       assignedUsers: finalAssignedUsers,
       sharedWith: shared,
     );
+  }
+
+  // Tên trạng thái hiển thị trên giao diện.
+  String get statusName {
+    switch (status) {
+      case 'todo':
+        return 'Chưa bắt đầu';
+
+      case 'in-progress':
+        return 'Đang thực hiện';
+
+      case 'completed':
+        return 'Hoàn thành';
+
+      case 'overdue':
+        return 'Quá hạn';
+
+      default:
+        return 'Không xác định';
+    }
+  }
+
+  // Kiểm tra công việc có đang quá hạn không.
+  bool get isOverdue {
+    return status == 'overdue';
+  }
+
+  // Kiểm tra công việc đã hoàn thành chưa.
+  bool get isCompleted {
+    return status == 'completed';
+  }
+
+  // Tên mức độ ưu tiên.
+  String get priorityName {
+    switch (priority) {
+      case 'low':
+        return 'Thấp';
+
+      case 'medium':
+        return 'Trung bình';
+
+      case 'high':
+        return 'Cao';
+
+      default:
+        return 'Không xác định';
+    }
   }
 
   String get creatorName {

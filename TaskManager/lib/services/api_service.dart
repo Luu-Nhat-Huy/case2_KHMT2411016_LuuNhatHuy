@@ -348,6 +348,38 @@ class ApiService {
     return Map<String, dynamic>.from(task);
   }
 
+  // =====================================================
+  // LỊCH SỬ HOẠT ĐỘNG CÔNG VIỆC
+  // =====================================================
+
+  static Future<List<Map<String, dynamic>>> getTaskActivities(
+      String taskId,
+      ) async {
+    final response = await http
+        .get(
+      Uri.parse('$baseUrl/api/tasks/$taskId/activities'),
+      headers: await _headers(auth: true),
+    )
+        .timeout(const Duration(seconds: 20));
+
+    final data = _decode(response);
+
+    if (data is! Map) {
+      throw ApiException('Dữ liệu lịch sử hoạt động không hợp lệ');
+    }
+
+    final activities = data['activities'] ?? [];
+
+    if (activities is! List) {
+      throw ApiException('Danh sách lịch sử hoạt động không hợp lệ');
+    }
+
+    return activities
+        .whereType<Map>()
+        .map((item) => Map<String, dynamic>.from(item))
+        .toList();
+  }
+
   static Future<Map<String, dynamic>> createTask(
       Map<String, dynamic> task,
       ) async {
@@ -420,7 +452,6 @@ class ApiService {
 
     _decode(response);
   }
-
 
   // =====================================================
   // THÔNG BÁO
@@ -495,5 +526,4 @@ class ApiService {
 
     _decode(response);
   }
-
 }

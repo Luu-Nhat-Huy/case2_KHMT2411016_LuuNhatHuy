@@ -1,5 +1,6 @@
 
 import 'package:flutter/material.dart';
+
 import '../models/task_model.dart';
 import '../services/api_service.dart';
 
@@ -18,54 +19,18 @@ class _TaskFormScreenState extends State<TaskFormScreen> {
   late final TextEditingController title;
   late final TextEditingController description;
 
-  late String status, priority;
+  late String status;
+  late String priority;
 
-  DateTime? startDate, dueDate;
+  DateTime? startDate;
+  DateTime? dueDate;
 
   bool saving = false;
-  bool loadingUsers = true;
 
-  List<Map<String, dynamic>> users = [];
-
-  String? assignedTo;
-  final Set<String> sharedIds = {};
-
-  // Lấy ID từ cả dạng ObjectId String và Map đã populate.
-  String? _getUserId(dynamic value) {
-    if (value == null) return null;
-
-    if (value is Map) {
-      final id = value['_id'] ?? value['id'];
-      return id?.toString();
-    }
-
-    return value.toString();
-  }
-
-  // Lấy tất cả người được giao, tránh trùng với người được chia sẻ.
-  Set<String> _getAssignedIds() {
-    final ids = <String>{};
-
-    final primaryId = _getUserId(widget.task?.assignedTo);
-    if (primaryId != null && primaryId.isNotEmpty) {
-      ids.add(primaryId);
-    }
-
-    final taskAssignedUsers = widget.task?.assignedUsers ?? [];
-    for (final user in taskAssignedUsers) {
-      final id = _getUserId(user);
-      if (id != null && id.isNotEmpty) {
-        ids.add(id);
-      }
-    }
-
-    final currentAssignedId = assignedTo;
-    if (currentAssignedId != null && currentAssignedId.isNotEmpty) {
-      ids.add(currentAssignedId);
-    }
-
-    return ids;
-  }
+  static const Color blue = Color(0xFF3867F4);
+  static const Color background = Color(0xFFF5F7FC);
+  static const Color borderColor = Color(0xFFE5EAF5);
+  static const Color textColor = Color(0xFF26334D);
 
   @override
   void initState() {
@@ -76,27 +41,28 @@ class _TaskFormScreenState extends State<TaskFormScreen> {
     title = TextEditingController(text: t?.title ?? '');
     description = TextEditingController(text: t?.description ?? '');
 
-    status = t?.status == 'pending' ? 'todo' : (t?.status ?? 'todo');
+    // Quá hạn là trạng thái do hệ thống tự động quản lý.
+    // Khi chỉnh sửa, hiển thị trạng thái làm việc trước đó.
+    final taskStatus = t?.status ?? 'todo';
+
+    if (taskStatus == 'overdue') {
+      status = 'todo';
+    } else if (taskStatus == 'pending') {
+      status = 'todo';
+    } else if ([
+      'todo',
+      'in-progress',
+      'completed',
+    ].contains(taskStatus)) {
+      status = taskStatus;
+    } else {
+      status = 'todo';
+    }
+
     priority = t?.priority ?? 'medium';
 
     startDate = t?.startDate;
     dueDate = t?.dueDate;
-
-    assignedTo = _getUserId(t?.assignedTo);
-
-    // Nạp danh sách người đã được chia sẻ trước đó.
-    for (final item in t?.sharedWith ?? <Map<String, dynamic>>[]) {
-      final id = _getUserId(item['user'] ?? item['userId']);
-
-      if (id != null && id.isNotEmpty) {
-        sharedIds.add(id);
-      }
-    }
-
-    // Không đưa người được giao vào danh sách chia sẻ.
-    sharedIds.removeAll(_getAssignedIds());
-
-    _loadUsers();
   }
 
   @override
@@ -106,43 +72,19 @@ class _TaskFormScreenState extends State<TaskFormScreen> {
     super.dispose();
   }
 
-  Future<void> _loadUsers() async {
-    try {
-      final result = await ApiService.getTaskUsers();
+  void _message(String message, {bool error = false}) {
+    if (!mounted) return;
 
-      if (!mounted) return;
-
-      setState(() {
-        users = result;
-        loadingUsers = false;
-
-        if (assignedTo != null &&
-            !users.any((u) => _getUserId(u) == assignedTo)) {
-          assignedTo = null;
-        }
-
-        // Loại các ID không còn tồn tại trong danh sách người dùng.
-        final validIds = users
-            .map(_getUserId)
-            .whereType<String>()
-            .toSet();
-
-        sharedIds.removeWhere((id) => !validIds.contains(id));
-
-        // Không chia sẻ cho người đang được giao.
-        sharedIds.removeAll(_getAssignedIds());
-      });
-    } catch (e) {
-      if (mounted) {
-        setState(() => loadingUsers = false);
-
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Không tải được danh sách người dùng: $e'),
-          ),
-        );
-      }
-    }
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(message),
+          behavior: SnackBarBehavior.floating,
+          backgroundColor:
+          error ? Colors.red.shade700 : const Color(0xFF238A62),
+        ),
+      );
   }
 
   String _dateOnly(DateTime? date) {
@@ -151,6 +93,14 @@ class _TaskFormScreenState extends State<TaskFormScreen> {
     return '${date.year.toString().padLeft(4, '0')}-'
         '${date.month.toString().padLeft(2, '0')}-'
         '${date.day.toString().padLeft(2, '0')}';
+  }
+
+  String _dateLabel(DateTime? date) {
+    if (date == null) return '';
+
+    return '${date.day.toString().padLeft(2, '0')}/'
+        '${date.month.toString().padLeft(2, '0')}/'
+        '${date.year}';
   }
 
   Future<void> _pickDate({required bool isStart}) async {
@@ -164,7 +114,7 @@ class _TaskFormScreenState extends State<TaskFormScreen> {
       helpText: isStart ? 'Chọn ngày bắt đầu' : 'Chọn hạn hoàn thành',
     );
 
-    if (picked != null) {
+    if (picked != null && mounted) {
       setState(() {
         if (isStart) {
           startDate = picked;
@@ -176,50 +126,43 @@ class _TaskFormScreenState extends State<TaskFormScreen> {
   }
 
   Future<void> _save() async {
+    if (saving) return;
+
     if (!_formKey.currentState!.validate()) return;
 
     if (startDate != null &&
         dueDate != null &&
         startDate!.isAfter(dueDate!)) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Ngày bắt đầu không được sau hạn hoàn thành'),
-        ),
+      _message(
+        'Ngày bắt đầu không được sau hạn hoàn thành.',
+        error: true,
       );
       return;
     }
 
-    // Lấy lại danh sách người được giao để loại khỏi danh sách chia sẻ.
-    final assignedIds = _getAssignedIds();
-
-    // Chỉ giữ những người được tick và không phải người được giao.
-    final sharedUserIds = sharedIds
-        .where((id) => id.isNotEmpty && !assignedIds.contains(id))
-        .toSet()
-        .toList();
-
-    setState(() => saving = true);
-
+    // Chỉ lưu thông tin cơ bản.
+    // Không cho phép người dùng tự đặt trạng thái overdue.
     final payload = <String, dynamic>{
       'title': title.text.trim(),
       'description': description.text.trim(),
-      'status': status,
       'priority': priority,
       'startDate': startDate == null ? null : _dateOnly(startDate),
       'dueDate': dueDate == null ? null : _dateOnly(dueDate),
-
-      // Luôn gửi người được giao khi tạo hoặc chỉnh sửa.
-      'assignedTo': assignedTo,
-
-      // Nếu không tick ai, giá trị gửi lên sẽ là [].
-      'sharedWith': sharedUserIds,
     };
 
-    debugPrint('===== TASK SAVE =====');
-    debugPrint('assignedTo: $assignedTo');
-    debugPrint('assignedIds: $assignedIds');
-    debugPrint('sharedIds đang chọn: $sharedIds');
-    debugPrint('sharedWith gửi Backend: $sharedUserIds');
+    // Chỉ gửi status khi tạo mới hoặc khi trạng thái được thay đổi.
+    // Nếu công việc ban đầu đang overdue, không gửi status để tránh
+    // ghi đè trạng thái hệ thống khi chỉ sửa nội dung.
+    final originalStatus = widget.task?.status;
+
+    if (widget.task == null) {
+      payload['status'] = status;
+    } else if (originalStatus != 'overdue' &&
+        originalStatus != status) {
+      payload['status'] = status;
+    }
+
+    setState(() => saving = true);
 
     try {
       if (widget.task == null) {
@@ -230,24 +173,18 @@ class _TaskFormScreenState extends State<TaskFormScreen> {
 
       if (!mounted) return;
 
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            widget.task == null
-                ? 'Đã tạo công việc'
-                : 'Đã cập nhật công việc và quyền chia sẻ',
-          ),
-        ),
+      _message(
+        widget.task == null
+            ? 'Đã tạo công việc thành công.'
+            : 'Đã cập nhật thông tin công việc.',
       );
 
       Navigator.pop(context, true);
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(e.toString()),
-            backgroundColor: Colors.red.shade700,
-          ),
+        _message(
+          'Không thể lưu công việc: $e',
+          error: true,
         );
       }
     } finally {
@@ -257,236 +194,496 @@ class _TaskFormScreenState extends State<TaskFormScreen> {
     }
   }
 
-  String _userLabel(Map<String, dynamic> user) {
-    return '${user['fullName'] ?? 'Không tên'} (${user['email'] ?? ''})';
+  // Tiêu đề của từng khu vực.
+  Widget _sectionHeader({
+    required IconData icon,
+    required String title,
+    required String subtitle,
+  }) {
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Container(
+          width: 40,
+          height: 40,
+          decoration: BoxDecoration(
+            color: const Color(0xFFEFF3FF),
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: Icon(icon, color: blue, size: 21),
+        ),
+        const SizedBox(width: 12),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                title,
+                style: const TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.bold,
+                  color: textColor,
+                ),
+              ),
+              const SizedBox(height: 3),
+              Text(
+                subtitle,
+                style: TextStyle(
+                  fontSize: 12,
+                  color: Colors.blueGrey.shade400,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  // Khung bao quanh mỗi nhóm nội dung.
+  Widget _sectionCard({
+    required Widget child,
+  }) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: borderColor),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.025),
+            blurRadius: 10,
+            offset: const Offset(0, 3),
+          ),
+        ],
+      ),
+      child: child,
+    );
+  }
+
+  // Nhãn của trường nhập liệu.
+  Widget _fieldLabel(String text, {bool required = false}) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Row(
+        children: [
+          Text(
+            text,
+            style: const TextStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.w600,
+              color: textColor,
+            ),
+          ),
+          if (required)
+            const Text(
+              ' *',
+              style: TextStyle(
+                color: Colors.red,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  // Trang trí chung cho ô nhập liệu.
+  InputDecoration _inputDecoration({
+    required String hint,
+    Widget? prefixIcon,
+  }) {
+    return InputDecoration(
+      hintText: hint,
+      hintStyle: TextStyle(
+        color: Colors.blueGrey.shade300,
+        fontSize: 13,
+      ),
+      prefixIcon: prefixIcon,
+      filled: true,
+      fillColor: const Color(0xFFFAFBFE),
+      contentPadding: const EdgeInsets.symmetric(
+        horizontal: 14,
+        vertical: 14,
+      ),
+      border: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(11),
+        borderSide: const BorderSide(color: borderColor),
+      ),
+      enabledBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(11),
+        borderSide: const BorderSide(color: borderColor),
+      ),
+      focusedBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(11),
+        borderSide: const BorderSide(color: blue, width: 1.5),
+      ),
+      errorBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(11),
+        borderSide: const BorderSide(color: Colors.red),
+      ),
+      focusedErrorBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(11),
+        borderSide: const BorderSide(color: Colors.red, width: 1.5),
+      ),
+    );
+  }
+
+  // Ô chọn trạng thái và độ ưu tiên.
+  Widget _buildDropdown({
+    required String label,
+    required String value,
+    required List<DropdownMenuItem<String>> items,
+    required ValueChanged<String?> onChanged,
+    required IconData icon,
+  }) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _fieldLabel(label),
+        DropdownButtonFormField<String>(
+          value: value,
+          isExpanded: true,
+          decoration: _inputDecoration(
+            hint: 'Chọn $label',
+            prefixIcon: Icon(icon, color: blue, size: 20),
+          ),
+          items: items,
+          onChanged: saving ? null : onChanged,
+        ),
+      ],
+    );
+  }
+
+  // Nút chọn ngày có khung bo góc.
+  Widget _dateButton({
+    required String title,
+    required DateTime? date,
+    required VoidCallback onPressed,
+    required VoidCallback onClear,
+    required IconData icon,
+  }) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _fieldLabel(title),
+        InkWell(
+          onTap: saving ? null : onPressed,
+          borderRadius: BorderRadius.circular(11),
+          child: Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(
+              horizontal: 13,
+              vertical: 14,
+            ),
+            decoration: BoxDecoration(
+              color: const Color(0xFFFAFBFE),
+              borderRadius: BorderRadius.circular(11),
+              border: Border.all(color: borderColor),
+            ),
+            child: Row(
+              children: [
+                Icon(icon, color: blue, size: 20),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    date == null ? 'Chọn $title' : _dateLabel(date),
+                    style: TextStyle(
+                      fontSize: 13,
+                      color: date == null ? Colors.blueGrey.shade300 : textColor,
+                      fontWeight:
+                      date == null ? FontWeight.normal : FontWeight.w600,
+                    ),
+                  ),
+                ),
+                if (date != null)
+                  IconButton(
+                    tooltip: 'Xóa ngày',
+                    onPressed: saving ? null : onClear,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(
+                      minWidth: 32,
+                      minHeight: 32,
+                    ),
+                    icon: const Icon(
+                      Icons.close,
+                      size: 18,
+                      color: Colors.redAccent,
+                    ),
+                  )
+                else
+                  Icon(
+                    Icons.calendar_month_outlined,
+                    color: Colors.blueGrey.shade300,
+                    size: 19,
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  // Thông báo chức năng phân công đã được tách riêng.
+  Widget _buildAssignmentNote() {
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: const Color(0xFFEFF4FF),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: const Color(0xFFD7E2FF),
+        ),
+      ),
+      child: const Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(
+            Icons.people_alt_outlined,
+            color: blue,
+            size: 22,
+          ),
+          SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Phân công & chia sẻ',
+                  style: TextStyle(
+                    fontWeight: FontWeight.bold,
+                    color: Color(0xFF294B9B),
+                    fontSize: 13,
+                  ),
+                ),
+                SizedBox(height: 5),
+                Text(
+                  'Sau khi tạo công việc, bạn có thể vào mục '
+                      'Phân công & chia sẻ trong màn hình chi tiết '
+                      'để chọn người thực hiện và cấp quyền truy cập.',
+                  style: TextStyle(
+                    fontSize: 12,
+                    height: 1.5,
+                    color: Color(0xFF34466D),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
-    final assignedIds = _getAssignedIds();
-
     return Scaffold(
+      backgroundColor: background,
       appBar: AppBar(
         title: Text(
           widget.task == null ? 'Thêm công việc' : 'Chỉnh sửa công việc',
+          style: const TextStyle(
+            fontWeight: FontWeight.bold,
+            color: textColor,
+            fontSize: 18,
+          ),
         ),
-        backgroundColor: const Color(0xFFF5F7FC),
+        backgroundColor: background,
+        elevation: 0,
+        foregroundColor: textColor,
+        centerTitle: false,
       ),
       body: Form(
         key: _formKey,
         child: ListView(
-          padding: const EdgeInsets.all(20),
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
           children: [
-            const Text(
-              'Tên công việc',
-              style: TextStyle(fontWeight: FontWeight.bold),
-            ),
-            const SizedBox(height: 8),
-            TextFormField(
-              controller: title,
-              decoration: const InputDecoration(
-                hintText: 'Nhập tên công việc',
-              ),
-              validator: (v) => v == null || v.trim().isEmpty
-                  ? 'Vui lòng nhập tên công việc'
-                  : null,
-            ),
-            const SizedBox(height: 18),
-
-            const Text(
-              'Mô tả',
-              style: TextStyle(fontWeight: FontWeight.bold),
-            ),
-            const SizedBox(height: 8),
-            TextFormField(
-              controller: description,
-              minLines: 3,
-              maxLines: 5,
-              decoration: const InputDecoration(
-                hintText: 'Nhập mô tả chi tiết...',
-              ),
-            ),
-            const SizedBox(height: 18),
-
-            const Text(
-              'Trạng thái',
-              style: TextStyle(fontWeight: FontWeight.bold),
-            ),
-            const SizedBox(height: 8),
-            DropdownButtonFormField<String>(
-              value: status,
-              items: const [
-                DropdownMenuItem(value: 'todo', child: Text('Chưa thực hiện')),
-                DropdownMenuItem(
-                  value: 'in-progress',
-                  child: Text('Đang thực hiện'),
-                ),
-                DropdownMenuItem(
-                  value: 'completed',
-                  child: Text('Đã hoàn thành'),
-                ),
-              ],
-              onChanged: (v) {
-                setState(() => status = v ?? status);
-              },
-            ),
-            const SizedBox(height: 18),
-
-            const Text(
-              'Mức độ ưu tiên',
-              style: TextStyle(fontWeight: FontWeight.bold),
-            ),
-            const SizedBox(height: 8),
-            DropdownButtonFormField<String>(
-              value: priority,
-              items: const [
-                DropdownMenuItem(value: 'low', child: Text('Thấp')),
-                DropdownMenuItem(value: 'medium', child: Text('Trung bình')),
-                DropdownMenuItem(value: 'high', child: Text('Cao')),
-              ],
-              onChanged: (v) {
-                setState(() => priority = v ?? priority);
-              },
-            ),
-            const SizedBox(height: 18),
-
-            const Text(
-              'Ngày bắt đầu',
-              style: TextStyle(fontWeight: FontWeight.bold),
-            ),
-            OutlinedButton.icon(
-              onPressed: () => _pickDate(isStart: true),
-              icon: const Icon(Icons.event_available),
-              label: Text(
-                startDate == null ? 'Chọn ngày bắt đầu' : _dateOnly(startDate),
-              ),
-            ),
-            if (startDate != null)
-              Align(
-                alignment: Alignment.centerLeft,
-                child: TextButton(
-                  onPressed: () => setState(() => startDate = null),
-                  child: const Text('Xóa ngày bắt đầu'),
+            const Padding(
+              padding: EdgeInsets.only(bottom: 16),
+              child: Text(
+                'Điền đầy đủ thông tin để quản lý công việc hiệu quả hơn.',
+                style: TextStyle(
+                  fontSize: 13,
+                  color: Color(0xFF8290A8),
                 ),
               ),
-            const SizedBox(height: 10),
-
-            const Text(
-              'Hạn hoàn thành',
-              style: TextStyle(fontWeight: FontWeight.bold),
             ),
-            OutlinedButton.icon(
-              onPressed: () => _pickDate(isStart: false),
-              icon: const Icon(Icons.calendar_month),
-              label: Text(
-                dueDate == null ? 'Chọn hạn hoàn thành' : _dateOnly(dueDate),
-              ),
-            ),
-            if (dueDate != null)
-              Align(
-                alignment: Alignment.centerLeft,
-                child: TextButton(
-                  onPressed: () => setState(() => dueDate = null),
-                  child: const Text('Xóa hạn hoàn thành'),
-                ),
-              ),
 
-            const Divider(height: 32),
-
-            const Text(
-              'Giao công việc cho',
-              style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
-            ),
-            const SizedBox(height: 8),
-
-            if (loadingUsers)
-              const LinearProgressIndicator()
-            else
-              DropdownButtonFormField<String>(
-                value: assignedTo,
-                isExpanded: true,
-                decoration: const InputDecoration(
-                  hintText: 'Chọn thành viên (không bắt buộc)',
-                ),
-                items: [
-                  const DropdownMenuItem<String>(
-                    value: null,
-                    child: Text('Không giao cho ai'),
+            // 1. THÔNG TIN CÔNG VIỆC.
+            _sectionCard(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  _sectionHeader(
+                    icon: Icons.assignment_outlined,
+                    title: 'Thông tin công việc',
+                    subtitle: 'Tên và mô tả chi tiết',
                   ),
-                  ...users.map(
-                        (u) => DropdownMenuItem<String>(
-                      value: _getUserId(u),
-                      child: Text(
-                        _userLabel(u),
-                        overflow: TextOverflow.ellipsis,
+                  const SizedBox(height: 20),
+
+                  _fieldLabel('Tên công việc', required: true),
+                  TextFormField(
+                    controller: title,
+                    enabled: !saving,
+                    textCapitalization: TextCapitalization.sentences,
+                    decoration: _inputDecoration(
+                      hint: 'Nhập tên công việc...',
+                      prefixIcon: const Icon(
+                        Icons.edit_note,
+                        color: blue,
+                      ),
+                    ),
+                    validator: (v) {
+                      if (v == null || v.trim().isEmpty) {
+                        return 'Vui lòng nhập tên công việc';
+                      }
+                      return null;
+                    },
+                  ),
+
+                  const SizedBox(height: 18),
+
+                  _fieldLabel('Mô tả'),
+                  TextFormField(
+                    controller: description,
+                    enabled: !saving,
+                    minLines: 4,
+                    maxLines: 6,
+                    textCapitalization: TextCapitalization.sentences,
+                    decoration: _inputDecoration(
+                      hint: 'Nhập mô tả chi tiết công việc...',
+                      prefixIcon: const Padding(
+                        padding: EdgeInsets.only(bottom: 65),
+                        child: Icon(
+                          Icons.description_outlined,
+                          color: blue,
+                        ),
                       ),
                     ),
                   ),
                 ],
-                onChanged: (value) {
-                  setState(() {
-                    assignedTo = value;
-
-                    if (value != null) {
-                      sharedIds.remove(value);
-                    }
-                  });
-                },
               ),
-
-            const SizedBox(height: 20),
-
-            const Text(
-              'Chia sẻ công việc với',
-              style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
             ),
-            const SizedBox(height: 4),
-            const Text(
-              'Người được chia sẻ có quyền xem công việc.',
-              style: TextStyle(color: Colors.grey, fontSize: 12),
+
+            const SizedBox(height: 16),
+
+            // 2. TRẠNG THÁI VÀ ĐỘ ƯU TIÊN.
+            _sectionCard(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  _sectionHeader(
+                    icon: Icons.tune,
+                    title: 'Trạng thái & độ ưu tiên',
+                    subtitle: 'Thiết lập tiến độ và mức độ quan trọng',
+                  ),
+                  const SizedBox(height: 20),
+
+                  _buildDropdown(
+                    label: 'Trạng thái',
+                    value: status,
+                    icon: Icons.track_changes,
+                    items: const [
+                      DropdownMenuItem(
+                        value: 'todo',
+                        child: Text('Chưa thực hiện'),
+                      ),
+                      DropdownMenuItem(
+                        value: 'in-progress',
+                        child: Text('Đang thực hiện'),
+                      ),
+                      DropdownMenuItem(
+                        value: 'completed',
+                        child: Text('Đã hoàn thành'),
+                      ),
+                    ],
+                    onChanged: (v) {
+                      setState(() => status = v ?? status);
+                    },
+                  ),
+
+                  const SizedBox(height: 18),
+
+                  _buildDropdown(
+                    label: 'Mức độ ưu tiên',
+                    value: priority,
+                    icon: Icons.flag_outlined,
+                    items: const [
+                      DropdownMenuItem(
+                        value: 'low',
+                        child: Text('Thấp'),
+                      ),
+                      DropdownMenuItem(
+                        value: 'medium',
+                        child: Text('Trung bình'),
+                      ),
+                      DropdownMenuItem(
+                        value: 'high',
+                        child: Text('Cao'),
+                      ),
+                    ],
+                    onChanged: (v) {
+                      setState(() => priority = v ?? priority);
+                    },
+                  ),
+                ],
+              ),
             ),
-            const SizedBox(height: 8),
 
-            if (!loadingUsers && users.isEmpty)
-              const Text('Chưa có tài khoản người dùng khác.'),
+            const SizedBox(height: 16),
 
-            ...users.where((u) {
-              final id = _getUserId(u);
-              return id != null && !assignedIds.contains(id);
-            }).map((u) {
-              final id = _getUserId(u)!;
+            // 3. THỜI GIAN THỰC HIỆN.
+            _sectionCard(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  _sectionHeader(
+                    icon: Icons.calendar_month_outlined,
+                    title: 'Thời gian thực hiện',
+                    subtitle: 'Xác định thời gian cho công việc',
+                  ),
+                  const SizedBox(height: 20),
 
-              return CheckboxListTile(
-                contentPadding: EdgeInsets.zero,
-                value: sharedIds.contains(id),
-                title: Text(
-                  u['fullName']?.toString() ?? 'Không tên',
-                ),
-                subtitle: Text(
-                  u['email']?.toString() ?? '',
-                ),
-                onChanged: (checked) {
-                  setState(() {
-                    if (checked == true) {
-                      sharedIds.add(id);
-                    } else {
-                      sharedIds.remove(id);
-                    }
-                  });
-                },
-              );
-            }),
+                  _dateButton(
+                    title: 'Ngày bắt đầu',
+                    date: startDate,
+                    icon: Icons.event_available_outlined,
+                    onPressed: () => _pickDate(isStart: true),
+                    onClear: () => setState(() => startDate = null),
+                  ),
+
+                  const SizedBox(height: 18),
+
+                  _dateButton(
+                    title: 'Hạn hoàn thành',
+                    date: dueDate,
+                    icon: Icons.event_busy_outlined,
+                    onPressed: () => _pickDate(isStart: false),
+                    onClear: () => setState(() => dueDate = null),
+                  ),
+                ],
+              ),
+            ),
+
+            const SizedBox(height: 16),
+
+            // 4. GHI CHÚ PHÂN CÔNG.
+            _buildAssignmentNote(),
 
             const SizedBox(height: 24),
 
+            // 5. NÚT LƯU.
             SizedBox(
-              height: 52,
+              height: 54,
               child: FilledButton.icon(
                 onPressed: saving ? null : _save,
                 icon: saving
                     ? const SizedBox(
-                  width: 18,
-                  height: 18,
+                  width: 19,
+                  height: 19,
                   child: CircularProgressIndicator(
                     strokeWidth: 2,
                     color: Colors.white,
@@ -494,10 +691,24 @@ class _TaskFormScreenState extends State<TaskFormScreen> {
                 )
                     : const Icon(Icons.save_outlined),
                 label: Text(
-                  saving ? 'Đang lưu...' : 'Lưu công việc',
+                  saving
+                      ? 'Đang lưu công việc...'
+                      : widget.task == null
+                      ? 'Tạo công việc'
+                      : 'Lưu thay đổi',
+                  style: const TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.bold,
+                  ),
                 ),
                 style: FilledButton.styleFrom(
-                  backgroundColor: const Color(0xFF3867F4),
+                  backgroundColor: blue,
+                  foregroundColor: Colors.white,
+                  disabledBackgroundColor: blue.withValues(alpha: 0.6),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  elevation: 0,
                 ),
               ),
             ),
